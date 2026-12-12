@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use serde_json::{Map, Value, json};
 use tx_core::plugin::Manifest;
@@ -101,9 +102,11 @@ impl Scale {
 }
 
 /// Isolated environment holding a private tmux server and seeded `tx` state.
-/// Kills its private tmux server and deletes all temp directories on `Drop`.
+/// Its private tmux server is killed and its temp directories are deleted when it is dropped,
+/// and by its [`spawn_reaper`] process when this program ends without dropping it.
 pub struct Sandbox {
     _root: tempfile::TempDir,
+    reaper: Child,
     pub home: PathBuf,
     pub directories: Directories,
     pub binaries_directory: PathBuf,
@@ -146,6 +149,7 @@ impl Sandbox {
             .map_err(|error| format!("create sandbox tempdir: {error}"))?;
         let home = root.path().join("home");
         let directories = Directories::under(&home);
+        let reaper = spawn_reaper(root.path(), &directories.run.join("tmux.sock"))?;
         for directory in [
             &directories.config,
             &directories.data,
@@ -371,6 +375,7 @@ impl Sandbox {
 
         Ok(Self {
             _root: root,
+            reaper,
             home,
             directories,
             binaries_directory: binaries_directory.to_owned(),
@@ -407,7 +412,11 @@ impl Sandbox {
             return flat;
         }
         let plugin_id = name.strip_prefix("tx-").unwrap_or(name);
-        let bundled = self.bundles_directory.join(plugin_id).join("bin").join(name);
+        let bundled = self
+            .bundles_directory
+            .join(plugin_id)
+            .join("bin")
+            .join(name);
         if bundled.is_file() {
             return bundled;
         }
@@ -480,15 +489,31 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .arg("-S")
-            .arg(self.socket())
-            .arg("kill-server")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        drop(self.reaper.stdin.take());
+        let _ = self.reaper.wait();
     }
+}
+
+/// The sandbox's teardown, as a process of its own: a shell that waits for its stdin to close,
+/// then kills the private tmux server and removes the root. This program holds the other end,
+/// so the teardown runs when the sandbox is dropped and also when the program ends without
+/// dropping it: a signal, a closed popup, a quit while a worker thread still runs suites. The
+/// shell has its own process group and ignores the terminal's signals, so it outlives both.
+fn spawn_reaper(root: &Path, socket: &Path) -> Result<Child, String> {
+    const SCRIPT: &str = r#"trap '' HUP INT TERM
+read -r _
+tmux -S "$1" kill-server
+rm -rf "$0""#;
+    Command::new("sh")
+        .args(["-c", SCRIPT])
+        .arg(root)
+        .arg(socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("spawn sandbox reaper: {error}"))
 }
 
 fn link_shipped_plugins(
@@ -519,11 +544,7 @@ fn link_shipped_plugins(
         for bin in manifest.bins() {
             let bundled = source.join("bin").join(bin);
             let flat = binaries_directory.join(bin);
-            let program = if flat.is_file() {
-                flat
-            } else {
-                bundled
-            };
+            let program = if flat.is_file() { flat } else { bundled };
             if program.exists() {
                 symlink_file(&program, &bundle.join("bin").join(bin))?;
             }
@@ -768,6 +789,9 @@ fn create_view_session(
             "@tx-view",
             "1",
         ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .env_remove("TMUX")
         .status();
     std::thread::sleep(std::time::Duration::from_millis(80));
