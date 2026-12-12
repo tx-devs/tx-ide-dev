@@ -17,6 +17,7 @@ use crate::sandbox::{Sandbox, directory_disk_bytes};
 
 pub const ALL_SUITES: &[&str] = &["cli", "hooks", "idle", "interactive", "storage", "memory"];
 
+#[derive(Clone, Copy)]
 pub struct RunOptions {
     pub iterations: usize,
     pub warmup: usize,

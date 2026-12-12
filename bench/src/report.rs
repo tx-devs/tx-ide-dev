@@ -217,6 +217,9 @@ pub fn print_report(report: &Report) {
     }
 }
 
+/// The smallest change, in percent, that a comparison calls faster or slower.
+pub const NOTABLE_CHANGE_PERCENT: f64 = 5.0;
+
 /// Outcome of comparing a candidate report against a saved baseline.
 pub struct ComparisonSummary {
     pub regressions: Vec<(String, f64)>,
@@ -278,8 +281,10 @@ pub fn print_comparison(
                 regressions.push((metric.name.clone(), f64::INFINITY));
                 "REGRESSION"
             }
-            (true, Some(percent), _) if percent.abs() >= 5.0 => "slower/larger",
-            (false, Some(percent), _) if percent.abs() >= 5.0 => "faster/smaller",
+            (true, Some(percent), _) if percent.abs() >= NOTABLE_CHANGE_PERCENT => "slower/larger",
+            (false, Some(percent), _) if percent.abs() >= NOTABLE_CHANGE_PERCENT => {
+                "faster/smaller"
+            }
             _ => "same",
         };
 
@@ -294,6 +299,45 @@ pub fn print_comparison(
     }
 
     ComparisonSummary { regressions }
+}
+
+/// How a metric moved against the same metric of a baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Better,
+    Worse,
+    Same,
+}
+
+/// The change of one metric against its baseline: in percent where the baseline is not zero,
+/// and what the change means. A change under [`NOTABLE_CHANGE_PERCENT`] is `Same`.
+#[derive(Clone, Copy, Debug)]
+pub struct Delta {
+    pub percent: Option<f64>,
+    pub difference: f64,
+    pub verdict: Verdict,
+}
+
+pub fn delta(previous: &Metric, current: &Metric) -> Delta {
+    let percent = relative_change_percent(previous.value, current.value);
+    let difference = current.value - previous.value;
+    let notable = match percent {
+        Some(percent) => percent.abs() >= NOTABLE_CHANGE_PERCENT,
+        None => difference.abs() >= f64::EPSILON,
+    };
+    let verdict = match (
+        notable,
+        is_worse(previous.value, current.value, current.higher_is_better),
+    ) {
+        (false, _) => Verdict::Same,
+        (true, true) => Verdict::Worse,
+        (true, false) => Verdict::Better,
+    };
+    Delta {
+        percent,
+        difference,
+        verdict,
+    }
 }
 
 fn relative_change_percent(previous: f64, current: f64) -> Option<f64> {
