@@ -6,6 +6,6 @@ needs: [tmux, git]
 
 verbs:
   - name: bench
-    usage: "bench [--scale small|realistic|heavy] [--compare BASE.json] [--output OUT.json] [--live-audit] [SUITE...]   run isolated tx-ide benchmarks"
+    usage: "bench [ui] [--scale small|realistic|heavy] [--compare BASE.json] [--output OUT.json] [--live-audit] [SUITE...]   run isolated tx-ide benchmarks (ui: as a terminal screen)"
     bin: tx-bench
     args: [bench]

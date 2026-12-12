@@ -4,6 +4,7 @@ mod live_audit;
 mod report;
 mod sandbox;
 mod suites;
+mod ui;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -25,6 +26,7 @@ struct Arguments {
     bundles: Option<PathBuf>,
     live_audit: bool,
     list_suites: bool,
+    tui: bool,
     suites: Vec<String>,
 }
 
@@ -80,17 +82,38 @@ fn execute() -> Result<ExitCode, String> {
         arguments.suites
     };
 
+    let run_options = RunOptions {
+        iterations: arguments.iterations,
+        warmup: arguments.warmup,
+    };
+
+    if arguments.tui {
+        if let Some(unknown) = selected_suites
+            .iter()
+            .find(|suite| !ALL_SUITES.contains(&suite.as_str()))
+        {
+            return Err(format!(
+                "unknown suite {unknown:?} (available: {})",
+                ALL_SUITES.join(", ")
+            ));
+        }
+        ui::run(ui::Options {
+            scale: arguments.scale,
+            run_options,
+            binaries_directory,
+            bundles_directory,
+            suites: selected_suites,
+            baseline: arguments.compare,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     eprintln!(
         "Seeding isolated sandbox (scale={}, binaries={})...",
         arguments.scale.as_str(),
         binaries_directory.display()
     );
     let sandbox = Sandbox::create(arguments.scale, &binaries_directory, &bundles_directory)?;
-
-    let run_options = RunOptions {
-        iterations: arguments.iterations,
-        warmup: arguments.warmup,
-    };
 
     let mut metrics = Vec::new();
     for suite in &selected_suites {
@@ -200,6 +223,7 @@ fn parse_arguments(mut raw: Vec<String>) -> Result<Arguments, String> {
         bundles: None,
         live_audit: false,
         list_suites: false,
+        tui: false,
         suites: Vec::new(),
     };
 
@@ -263,6 +287,7 @@ fn parse_arguments(mut raw: Vec<String>) -> Result<Arguments, String> {
             }
             "--live-audit" => arguments.live_audit = true,
             "--list" => arguments.list_suites = true,
+            "--tui" | "ui" => arguments.tui = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag:?} (use --help)"));
             }
@@ -284,6 +309,7 @@ USAGE:
   tx bench --scale realistic --output baseline.json
   tx bench --scale realistic --compare baseline.json
   tx bench --live-audit
+  tx bench ui [--scale small] [--compare baseline.json]
 
 OPTIONS:
   --scale <small|realistic|heavy>       Fixture scale (default: realistic)
@@ -297,6 +323,7 @@ OPTIONS:
   --bundles <DIR>                       Directory with plugin.yaml bundles
   --live-audit                          Read-only audit of live $TX_DATA_DIR & processes
   --list                                List available suites
+  ui, --tui                             The benchmarks and the live audit as a terminal screen
   -h, --help                            Show this help
 
 SUITES:
