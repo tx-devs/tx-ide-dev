@@ -1,0 +1,11 @@
+api: 1
+id: bench
+description: Isolated performance, memory, and storage benchmark suite + live health audit for tx-ide.
+tier: extra
+needs: [tmux, git]
+
+verbs:
+  - name: bench
+    usage: "bench [--scale small|realistic|heavy] [--compare BASE.json] [--output OUT.json] [--live-audit] [SUITE...]   run isolated tx-ide benchmarks"
+    bin: tx-bench
+    args: [bench]
