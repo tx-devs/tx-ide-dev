@@ -6,8 +6,8 @@ license = "MIT"
 description = "User plugin for isolated performance, memory, and storage benchmarks of tx-ide."
 
 [dependencies]
-tx-core = { path = "../../sandbox/tx-ide-rs/tx-core" }
-tx-client = { path = "../../sandbox/tx-ide-rs/tx-client" }
+tx-core = { path = "../../../sandbox/tx-ide-rs/tx-core" }
+tx-client = { path = "../../../sandbox/tx-ide-rs/tx-client" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 tempfile = "3"
