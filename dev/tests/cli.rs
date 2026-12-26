@@ -9,6 +9,23 @@ use std::time::Duration;
 
 use tx_tests::Cli;
 
+/// A sandbox with the tx-ide plugins `shipped`, and this package's own bundle installed the way
+/// `install.sh` does it: as a user plugin, under `<config>/plugins/dev`.
+fn sandbox(shipped: &[&str]) -> Cli {
+    let cli = Cli::with_plugins(shipped);
+    let bundle = cli.plugins_dir().join("dev");
+    std::fs::create_dir_all(bundle.join("bin")).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (target, link) in [
+        (source.join("plugin.yaml"), "plugin.yaml"),
+        (source.join("harness"), "harness"),
+        (PathBuf::from(env!("CARGO_BIN_EXE_tx-dev")), "bin/tx-dev"),
+    ] {
+        std::os::unix::fs::symlink(target, bundle.join(link)).unwrap();
+    }
+    cli
+}
+
 fn xdg_env(cli: &Cli) -> Vec<(&'static str, PathBuf)> {
     let base = cli.dir.path().join("xdg");
     let run = cli.dir.path().join("run");
@@ -45,6 +62,7 @@ fn run_dev_in(cli: &Cli, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) 
     env.extend_from_slice(extra_env);
     let output = cli
         .command(&full_args, &env)
+        .env_remove("CARGO_TARGET_DIR")
         .current_dir(cwd)
         .output()
         .unwrap();
@@ -167,7 +185,7 @@ fn wait_for_pane_text(socket: &Path, target: &str, expected: &str) -> String {
 #[test]
 fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
 
     let live_env = [
         ("TX_ORIGIN_APPNAME", "tx-ide"),
@@ -249,7 +267,7 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
 #[test]
 fn two_dev_instances_do_not_pollute_each_other() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
 
     let one_data = PathBuf::from(
         run_dev(&cli, &["create", "one", "--fake-engine"], &[])
@@ -306,7 +324,7 @@ fn two_dev_instances_do_not_pollute_each_other() {
 
 #[test]
 fn remotes_are_never_copied_and_assistant_is_disabled_by_default() {
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
     tx_tests::write_plugin(
         &cli.plugin_dirs[0],
         "assistant",
@@ -330,7 +348,7 @@ fn remotes_are_never_copied_and_assistant_is_disabled_by_default() {
 #[test]
 fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
 
     tx_tests::write_plugin(
         &cli.plugin_dirs[0],
@@ -383,7 +401,7 @@ fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
 
 #[test]
 fn worktree_overlay_picks_up_built_binaries() {
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
 
     let fake_repo = cli.dir.path().join("fake-repo");
     std::fs::create_dir_all(fake_repo.join("tx-core")).unwrap();
@@ -426,7 +444,7 @@ fn worktree_overlay_picks_up_built_binaries() {
 #[test]
 fn ui_dev_instance_generates_tmux_conf_and_starts_discoverable_home_view() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev", "ui"]);
+    let cli = sandbox(&["ui"]);
     let data_dir = PathBuf::from(run_dev(&cli, &["create", "uitest"], &[]).trim().to_owned());
     let tmux_conf = std::fs::read_to_string(data_dir.join("tmux.conf")).unwrap();
     assert!(
@@ -481,7 +499,7 @@ fn ui_dev_instance_generates_tmux_conf_and_starts_discoverable_home_view() {
 
 #[test]
 fn worktree_overlay_skips_tx_binary_without_origin_guard() {
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
     let fake_repo = cli.dir.path().join("old-repo");
     std::fs::create_dir_all(fake_repo.join("tx-core")).unwrap();
     std::fs::create_dir_all(fake_repo.join("plugins")).unwrap();
@@ -517,7 +535,7 @@ fn worktree_overlay_skips_tx_binary_without_origin_guard() {
 
 #[test]
 fn refuses_to_touch_live_tx_ide() {
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
     let xdg = xdg_env(&cli);
     let env: Vec<(&str, &str)> = xdg
         .iter()
@@ -536,7 +554,7 @@ fn refuses_to_touch_live_tx_ide() {
 
 #[test]
 fn dev_attach_rejects_missing_or_unknown_instance() {
-    let cli = Cli::with_plugins(&["dev", "ui"]);
+    let cli = sandbox(&["ui"]);
     let xdg = xdg_env(&cli);
     let env: Vec<(&str, &str)> = xdg
         .iter()
@@ -558,7 +576,7 @@ fn dev_attach_rejects_missing_or_unknown_instance() {
 #[test]
 fn fake_engine_sessions_are_persistent_and_support_hook_states() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev"]);
+    let cli = sandbox(&[]);
 
     let data_dir = PathBuf::from(
         run_dev(&cli, &["create", "persist", "--fake-engine"], &[])
@@ -639,7 +657,7 @@ fn fake_engine_sessions_are_persistent_and_support_hook_states() {
 #[test]
 fn feature_testing_layout_view_replaces_bare_home_and_is_discoverable() {
     tx_tests::require_tmux!();
-    let cli = Cli::with_plugins(&["dev", "ui", "layouts"]);
+    let cli = sandbox(&["ui", "layouts"]);
 
     let data_dir = PathBuf::from(
         run_dev(&cli, &["create", "layouttest", "--fake-engine"], &[])

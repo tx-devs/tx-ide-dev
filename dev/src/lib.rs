@@ -622,13 +622,8 @@ fn install_fake_engine(directories: &Directories) -> Result<(), Error> {
         .map_err(|error| Error::failed(format!("{}: {error}", bin_dir.display())))?;
     std::fs::write(plugin_dir.join(MANIFEST_FILE), FAKE_ENGINE_MANIFEST)
         .map_err(|error| Error::failed(format!("write engine-fake manifest: {error}")))?;
-    let shipped_dev_bin = directories.data.join("shipped/dev/bin/tx-dev");
-    let binary = if shipped_dev_bin.is_file() {
-        shipped_dev_bin
-    } else {
-        std::env::current_exe()
-            .map_err(|error| Error::failed(format!("locate tx-dev binary: {error}")))?
-    };
+    let binary = std::env::current_exe()
+        .map_err(|error| Error::failed(format!("locate tx-dev binary: {error}")))?;
     ensure_symlink(&binary, &bin_dir.join("engine-fake"))?;
     Ok(())
 }

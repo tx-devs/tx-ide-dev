@@ -11,9 +11,7 @@ use std::process::{Child, Command, Output, Stdio};
 use serde_json::{Map, Value, json};
 use tx_core::plugin::Manifest;
 use tx_core::store::AgentStore;
-use tx_core::{
-    Agent, AgentId, CoreConfig, Directories, EngineKind, IdleReason, LlmEngineState, TxCore,
-};
+use tx_core::{Agent, AgentId, CoreConfig, Directories, EngineKind, LlmEngineState, TxCore};
 
 /// Parameterized fixture size for reproducible scaling tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,11 +260,6 @@ impl Sandbox {
             } else {
                 LlmEngineState::Idle
             };
-            let idle_reason = if state == LlmEngineState::Idle {
-                Some(IdleReason::Finished)
-            } else {
-                None
-            };
             let agent = Agent {
                 id: id.clone(),
                 name: name.clone(),
@@ -275,7 +268,7 @@ impl Sandbox {
                 roles: vec!["developer".to_owned()],
                 definition: None,
                 state,
-                idle_reason,
+                waiting_on: None,
                 created_at: now - 3600.0 + index as f64,
                 last_modified_at: now - 60.0 + index as f64,
                 last_activity_at: Some(now - 30.0 + index as f64),
@@ -325,7 +318,7 @@ impl Sandbox {
                 roles: vec!["developer".to_owned()],
                 definition: None,
                 state: LlmEngineState::Ended,
-                idle_reason: None,
+                waiting_on: None,
                 created_at: ended_at - 1800.0,
                 last_modified_at: ended_at,
                 last_activity_at: Some(ended_at),
