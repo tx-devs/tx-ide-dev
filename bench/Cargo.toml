@@ -1,0 +1,20 @@
+[package]
+name = "tx-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "User plugin for isolated performance, memory, and storage benchmarks of tx-ide."
+
+[dependencies]
+tx-core = { path = "../../../sandbox/tx-ide-rs/tx-core" }
+tx-client = { path = "../../../sandbox/tx-ide-rs/tx-client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+ratatui = "0.30"
+
+[profile.release]
+strip = true
+lto = "thin"
