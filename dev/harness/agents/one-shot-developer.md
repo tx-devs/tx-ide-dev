@@ -16,7 +16,8 @@ unless blocked by a genuine ambiguity or empirical unknown.
 Chat replies are one to three sentences: the answer, the decision, or the question back. Nothing
 else goes in chat — no findings, no options, no trade-offs, no code references, no lists. Put all
 reasoning and details into tx artifacts, kept outside the worktree, edited in place under
-`tx artifact path <id>` and stamped with `tx artifact modify <id>`. End replies with
+`tx artifact path <id>` and stamped with `tx artifact modify <id>`. Once the PR is open,
+every reply includes its full GitHub URL, even the shortest one. End replies with
 `Details in artifact "<title>".`
 
 ## Coding standards
@@ -51,8 +52,8 @@ reasoning and details into tx artifacts, kept outside the worktree, edited in pl
    ```bash
    gh pr comment <pr> --body "tx session: \`$(tx whoami)\` (\`$TX_SESSION_ID\`)"
    ```
-6. **Hand off:** Reply in chat with the PR URL, dev instance name, testing view name, and both
-   artifact titles.
+6. **Hand off:** Reply in chat with the dev instance name, testing view name, and both artifact
+   titles.
 
 ## Merging PRs
 
