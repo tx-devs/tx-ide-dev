@@ -6,9 +6,10 @@ needs: [vhs, ffmpeg, tmux]
 
 verbs:
   - name: record
-    usage: "record run|report|attach ...   record isolated dev instances with VHS and burned-in keystroke bar"
+    usage: "record run|report|upload|attach ...   record isolated dev instances with VHS and burned-in keystroke bar"
     bin: tx-record
     args: [record]
 
 resources:
+  - harness/agents/one-shot-developer.d/record.md
   - harness/skills/tx-record/SKILL.md

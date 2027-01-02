@@ -7,7 +7,7 @@ They are not part of tx-ide: each installs into `~/.config/tx-ide/plugins/<id>/`
 | --- | --- |
 | [`bench/`](bench) | Isolated performance, memory and storage benchmarks of tx-ide, a live health audit, and a terminal screen for both (`tx bench`, `tx bench ui`). |
 | [`dev/`](dev) | Isolated tx instances to test tx and plugin changes in, with a stand-in engine that costs nothing (`tx dev`). Brings the `one-shot-developer` agent, the `tx-dev` and `tx-issues` skills, and what the `developer` and `tx-assistant` agents have to know about working on tx-ide. |
-| [`record/`](record) | Isolated VHS recordings of `tx dev` instances (`tx record`): burns a color-coded right-to-left keystroke bar into MP4/GIF outputs and builds self-contained full-width HTML review reports with `0.5x`–`4x` speed controls. Ships the `tx-record` skill. |
+| [`record/`](record) | Isolated VHS recordings of `tx dev` instances (`tx record`): burns a color-coded right-to-left keystroke bar into MP4/GIF outputs, builds self-contained full-width HTML review reports with `0.5x`–`4x` speed controls, and uploads PR GIFs to GitHub Release storage outside git history. Ships the `tx-record` skill and extends `one-shot-developer`. |
 
 ## Install
 

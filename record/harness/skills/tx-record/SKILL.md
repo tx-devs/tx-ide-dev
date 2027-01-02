@@ -16,8 +16,9 @@ It refuses `tx-ide` and dynamically strips all inherited `TMUX*` and `TX_*` vari
 ## Commands
 
 ```bash
-tx record run <instance> <tape> -o <out.mp4> [--speed <N>] [--gif [<out.gif>]] [--no-keybar] [--html <out.html>] [--title <title>]
+tx record run <instance> <tape> -o <out.mp4> [--speed <N>] [--gif [<out.gif>]] [--no-keybar] [--html <out.html>] [--title <title>] [--allow-real-engine]
 tx record report -o <out.html> [--title <title>] [--before <mp4>] [--after <mp4>] [--compare-tape <tape>] [--clip <label>=<mp4>]... [--tape <file.tape>]...
+tx record upload <file.gif> --name <asset-name> [--repo tx-devs/tx-ide-dev] [--tag pr-media]
 tx record attach <instance> [view]
 ```
 

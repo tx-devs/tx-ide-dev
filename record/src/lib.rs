@@ -17,6 +17,7 @@ use serde::Deserialize;
 use tx_core::config::{Directories, SOCKET_FILE};
 use tx_core::host::args::Global;
 use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, directories as resolve_xdg_directories};
+use tx_core::host::user_config;
 
 use crate::events::parse_vhs_log;
 use crate::ffmpeg::{burn_keybar_mp4, copy_or_retime_mp4, encode_gif, probe_video};
@@ -25,6 +26,9 @@ use crate::keybar::KeybarRenderer;
 
 const DEV_METADATA_FILE: &str = "dev-instance.json";
 const DEFAULT_GIF_WIDTH: u32 = 1280;
+const DEFAULT_UPLOAD_REPO: &str = "tx-devs/tx-ide-dev";
+const DEFAULT_UPLOAD_TAG: &str = "pr-media";
+const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024; // 10 MB GitHub inline media limit
 
 pub const USAGE: &str = "\
 usage: tx record <subcommand> ...
@@ -35,14 +39,19 @@ Never attaches to or records the live `tx-ide` server.
 
 subcommands:
   run <instance> <tape> -o <out.mp4> [--speed <N>] [--gif [<out.gif>]]
-      [--no-keybar] [--html <out.html>] [--title <title>]
-      Run <tape> strictly against dev instance <instance>, burn the bottom keybar into
-      <out.mp4>, and optionally emit a companion GIF or HTML review page.
+      [--no-keybar] [--html <out.html>] [--title <title>] [--allow-real-engine]
+      Run <tape> strictly against fake-engine dev instance <instance> (refusing instances
+      with configured remotes unless --allow-real-engine is passed), burn the bottom
+      keybar into <out.mp4>, and optionally emit a companion GIF or HTML review page.
 
   report -o <out.html> [--title <title>] [--before <mp4>] [--after <mp4>]
       [--compare-tape <tape>] [--clip <label>=<mp4>]... [--tape <file.tape>]...
       Assemble recorded MP4 clips (and/or a synchronized Before/After pair) into a
       self-contained full-width HTML review page with 0.5x/1x/1.5x/2x/4x speed controls.
+
+  upload <file.gif> --name <asset-name> [--repo <owner/repo>] [--tag <tag>]
+      Upload a verified GIF/WebP/PNG to GitHub Release asset storage (default:
+      tx-devs/tx-ide-dev tag `pr-media`, zero git-history bloat) and print its inline URL.
 
   attach <instance> [view]
       Tape helper: strip all TMUX*/TX_* variables, verify the socket belongs to
@@ -52,6 +61,8 @@ subcommands:
 #[derive(Deserialize)]
 struct DevInstanceMetadata {
     tx_bin: PathBuf,
+    #[serde(default)]
+    fake_engine: bool,
 }
 
 #[derive(Debug)]
@@ -96,6 +107,7 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
         }
         "run" => command_run(rest),
         "report" => command_report(rest),
+        "upload" => command_upload(rest),
         "attach" => command_attach(rest),
         other => Err(Error::usage(format!("unknown subcommand {other:?}"))),
     }
@@ -134,7 +146,7 @@ fn directories_for(name: &str) -> Result<Directories, Error> {
         .map_err(|error| Error::failed(error.to_string()))
 }
 
-fn load_dev_tx_bin(name: &str) -> Result<(Directories, PathBuf), Error> {
+fn load_dev_metadata(name: &str) -> Result<(Directories, DevInstanceMetadata), Error> {
     let directories = directories_for(name)?;
     let metadata_path = directories.state.join(DEV_METADATA_FILE);
     let text = std::fs::read_to_string(&metadata_path).map_err(|error| {
@@ -145,7 +157,33 @@ fn load_dev_tx_bin(name: &str) -> Result<(Directories, PathBuf), Error> {
     })?;
     let metadata: DevInstanceMetadata = serde_json::from_str(&text)
         .map_err(|error| Error::failed(format!("parse {}: {error}", metadata_path.display())))?;
-    Ok((directories, metadata.tx_bin))
+    Ok((directories, metadata))
+}
+
+fn verify_safe_recording_instance(
+    name: &str,
+    directories: &Directories,
+    metadata: &DevInstanceMetadata,
+    allow_real_engine: bool,
+) -> Result<(), Error> {
+    if !allow_real_engine && !metadata.fake_engine {
+        return Err(Error::failed(format!(
+            "dev instance {name:?} was not created with --fake-engine (pass --allow-real-engine to override)"
+        )));
+    }
+    let config_path = directories.config.join(user_config::FILE_NAME);
+    if config_path.is_file() {
+        let loaded = user_config::load(&config_path)
+            .map_err(|error| Error::failed(format!("read {}: {error}", config_path.display())))?;
+        if !loaded.remotes.is_empty() {
+            let names: Vec<&str> = loaded.remotes.keys().map(String::as_str).collect();
+            return Err(Error::failed(format!(
+                "refusing to record dev instance {name:?}: remotes configured ({}) could leak live hosts",
+                names.join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn strip_tx_and_tmux(command: &mut Command) {
@@ -199,7 +237,8 @@ fn command_attach(arguments: &[String]) -> Result<u8, Error> {
         [instance, view] => (instance.as_str(), view.as_str()),
         _ => return Err(Error::usage("attach takes <instance> [view]")),
     };
-    let (directories, tx_bin) = load_dev_tx_bin(instance)?;
+    let (directories, metadata) = load_dev_metadata(instance)?;
+    let tx_bin = metadata.tx_bin;
     let expected_socket = directories.run.join(SOCKET_FILE);
     verify_isolated_socket(&tx_bin, instance, &expected_socket, view)?;
 
@@ -224,6 +263,7 @@ struct RunOptions {
     no_keybar: bool,
     html: Option<PathBuf>,
     title: Option<String>,
+    allow_real_engine: bool,
 }
 
 fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Error> {
@@ -235,6 +275,7 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Error> {
     let mut no_keybar = false;
     let mut html: Option<PathBuf> = None;
     let mut title: Option<String> = None;
+    let mut allow_real_engine = false;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -272,6 +313,10 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Error> {
             }
             "--no-keybar" => {
                 no_keybar = true;
+                index += 1;
+            }
+            "--allow-real-engine" => {
+                allow_real_engine = true;
                 index += 1;
             }
             "--html" => {
@@ -317,6 +362,7 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Error> {
         no_keybar,
         html,
         title,
+        allow_real_engine,
     })
 }
 
@@ -329,7 +375,13 @@ fn bar_height_for(terminal_height: u32) -> u32 {
 
 fn command_run(arguments: &[String]) -> Result<u8, Error> {
     let options = parse_run_options(arguments)?;
-    let (directories, _tx_bin) = load_dev_tx_bin(&options.instance)?;
+    let (directories, metadata) = load_dev_metadata(&options.instance)?;
+    verify_safe_recording_instance(
+        &options.instance,
+        &directories,
+        &metadata,
+        options.allow_real_engine,
+    )?;
     let expected_socket = directories.run.join(SOCKET_FILE);
     if !expected_socket.exists() {
         return Err(Error::failed(format!(
@@ -625,6 +677,157 @@ fn command_report(arguments: &[String]) -> Result<u8, Error> {
     Ok(0)
 }
 
+pub fn validate_upload_asset(path: &Path, asset_name: &str) -> Result<(), String> {
+    if asset_name.is_empty()
+        || asset_name.contains('/')
+        || asset_name.contains('\\')
+        || asset_name == "."
+        || asset_name == ".."
+        || !asset_name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_.-".contains(character))
+    {
+        return Err(format!(
+            "asset name {asset_name:?} must be a simple filename matching [A-Za-z0-9_.-]+"
+        ));
+    }
+    let extension = Path::new(asset_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("gif" | "webp" | "png")) {
+        return Err(format!(
+            "refusing to upload {asset_name:?}: only .gif, .webp, and .png inline PR assets are allowed"
+        ));
+    }
+    let file_metadata =
+        std::fs::metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !file_metadata.is_file() {
+        return Err(format!("not a file: {}", path.display()));
+    }
+    if file_metadata.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "refusing to upload {} ({} MB > 10 MB GitHub inline limit); try recording with --speed 2",
+            path.display(),
+            file_metadata.len() / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_release_exists(repo: &str, tag: &str) -> Result<(), Error> {
+    let view = Command::new("gh")
+        .args(["release", "view", tag, "--repo", repo])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| Error::failed(format!("cannot run gh: {error}")))?;
+    if view.success() {
+        return Ok(());
+    }
+    let create = Command::new("gh")
+        .args([
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repo,
+            "--prerelease",
+            "--title",
+            "PR test recordings",
+            "--notes",
+            "Automated VHS test recordings stored in GitHub Release asset storage (outside git history).",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::failed(format!("cannot create release {tag} on {repo}: {error}")))?;
+    if !create.status.success() {
+        return Err(Error::failed(format!(
+            "gh release create {tag} on {repo} failed: {}",
+            String::from_utf8_lossy(&create.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn command_upload(arguments: &[String]) -> Result<u8, Error> {
+    let mut file: Option<PathBuf> = None;
+    let mut asset_name: Option<String> = None;
+    let mut repo = DEFAULT_UPLOAD_REPO.to_owned();
+    let mut tag = DEFAULT_UPLOAD_TAG.to_owned();
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--name" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("upload: --name needs an asset filename"))?;
+                asset_name = Some(value.clone());
+                index += 2;
+            }
+            "--repo" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("upload: --repo needs <owner/repo>"))?;
+                repo = value.clone();
+                index += 2;
+            }
+            "--tag" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("upload: --tag needs a release tag"))?;
+                tag = value.clone();
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::usage(format!("upload: unknown flag {flag:?}")));
+            }
+            positional => {
+                if file.is_some() {
+                    return Err(Error::usage(format!(
+                        "upload: unexpected extra argument {positional:?}"
+                    )));
+                }
+                file = Some(PathBuf::from(positional));
+                index += 1;
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| Error::usage("upload takes <file.gif> --name <asset-name>"))?;
+    let asset_name = asset_name.ok_or_else(|| {
+        Error::usage("upload requires --name <asset-name> (e.g. pr-495-after.gif)")
+    })?;
+    validate_upload_asset(&file, &asset_name).map_err(Error::usage)?;
+
+    ensure_release_exists(&repo, &tag)?;
+
+    // Copy into a temp file with the exact target asset name so `gh release upload` names it cleanly.
+    let temporary_dir =
+        tempfile::tempdir().map_err(|error| Error::failed(format!("create temp dir: {error}")))?;
+    let staged = temporary_dir.path().join(&asset_name);
+    std::fs::copy(&file, &staged)
+        .map_err(|error| Error::failed(format!("stage {}: {error}", file.display())))?;
+
+    let output = Command::new("gh")
+        .args(["release", "upload", &tag, "--repo", &repo, "--clobber"])
+        .arg(&staged)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::failed(format!("cannot run gh release upload: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::failed(format!(
+            "gh release upload failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    println!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +847,15 @@ mod tests {
         assert_eq!(bar_height_for(1440), 150);
         assert_eq!(bar_height_for(2160), 226);
         assert_eq!(bar_height_for(1080) % 2, 0);
+    }
+
+    #[test]
+    fn upload_validation_rejects_bad_names_and_non_images() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"GIF89a").unwrap();
+        assert!(validate_upload_asset(temp.path(), "pr-123-after.gif").is_ok());
+        assert!(validate_upload_asset(temp.path(), "pr-123-after.mp4").is_err());
+        assert!(validate_upload_asset(temp.path(), "../evil.gif").is_err());
+        assert!(validate_upload_asset(temp.path(), "").is_err());
     }
 }
