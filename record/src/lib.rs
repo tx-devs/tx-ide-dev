@@ -1,0 +1,648 @@
+//! `tx record`: isolated VHS recordings of `tx dev` instances with burned-in color-coded keybar
+//! and speed-controlled HTML review reports.
+
+pub mod events;
+pub mod ffmpeg;
+pub mod html;
+pub mod keybar;
+
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use serde::Deserialize;
+use tx_core::config::{Directories, SOCKET_FILE};
+use tx_core::host::args::Global;
+use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, directories as resolve_xdg_directories};
+
+use crate::events::parse_vhs_log;
+use crate::ffmpeg::{burn_keybar_mp4, copy_or_retime_mp4, encode_gif, probe_video};
+use crate::html::{ReportClip, ReportInput, write_html_report};
+use crate::keybar::KeybarRenderer;
+
+const DEV_METADATA_FILE: &str = "dev-instance.json";
+const DEFAULT_GIF_WIDTH: u32 = 1280;
+
+pub const USAGE: &str = "\
+usage: tx record <subcommand> ...
+
+Record isolated `tx dev` instances with VHS, burning a color-coded right-to-left keybar
+into MP4/GIF outputs and generating speed-controlled self-contained HTML review pages.
+Never attaches to or records the live `tx-ide` server.
+
+subcommands:
+  run <instance> <tape> -o <out.mp4> [--speed <N>] [--gif [<out.gif>]]
+      [--no-keybar] [--html <out.html>] [--title <title>]
+      Run <tape> strictly against dev instance <instance>, burn the bottom keybar into
+      <out.mp4>, and optionally emit a companion GIF or HTML review page.
+
+  report -o <out.html> [--title <title>] [--before <mp4>] [--after <mp4>]
+      [--compare-tape <tape>] [--clip <label>=<mp4>]... [--tape <file.tape>]...
+      Assemble recorded MP4 clips (and/or a synchronized Before/After pair) into a
+      self-contained full-width HTML review page with 0.5x/1x/1.5x/2x/4x speed controls.
+
+  attach <instance> [view]
+      Tape helper: strip all TMUX*/TX_* variables, verify the socket belongs to
+      <instance> (refusing live tx-ide), and exec `<instance>'s tx ui view attach`.
+";
+
+#[derive(Deserialize)]
+struct DevInstanceMetadata {
+    tx_bin: PathBuf,
+}
+
+#[derive(Debug)]
+enum Error {
+    Usage(String),
+    Failed(String),
+}
+
+impl Error {
+    fn usage(message: impl Into<String>) -> Self {
+        Self::Usage(message.into())
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+pub fn run(arguments: &[String]) -> u8 {
+    match dispatch(arguments) {
+        Ok(code) => code,
+        Err(Error::Usage(message)) => {
+            eprintln!("tx record: {message}\n{USAGE}");
+            2
+        }
+        Err(Error::Failed(message)) => {
+            eprintln!("tx record: {message}");
+            1
+        }
+    }
+}
+
+fn dispatch(arguments: &[String]) -> Result<u8, Error> {
+    let Some((first, rest)) = arguments.split_first() else {
+        print!("{USAGE}");
+        return Ok(0);
+    };
+    match first.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        "run" => command_run(rest),
+        "report" => command_report(rest),
+        "attach" => command_attach(rest),
+        other => Err(Error::usage(format!("unknown subcommand {other:?}"))),
+    }
+}
+
+pub fn validate_instance_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_.-".contains(character))
+    {
+        return Err(format!(
+            "instance name {name:?} must match [A-Za-z0-9_.-]+ (valid TX_APPNAME)"
+        ));
+    }
+    if name == DEFAULT_APPNAME {
+        return Err(format!(
+            "refusing to record live instance {DEFAULT_APPNAME:?}; target an isolated `tx dev` instance instead"
+        ));
+    }
+    Ok(())
+}
+
+fn directories_for(name: &str) -> Result<Directories, Error> {
+    validate_instance_name(name).map_err(Error::usage)?;
+    let clean_env = |key: &str| -> Option<OsString> {
+        if key.starts_with("TX_") {
+            None
+        } else {
+            std::env::var_os(key).filter(|value| !value.is_empty())
+        }
+    };
+    resolve_xdg_directories(&Global::default(), name, &clean_env)
+        .map_err(|error| Error::failed(error.to_string()))
+}
+
+fn load_dev_tx_bin(name: &str) -> Result<(Directories, PathBuf), Error> {
+    let directories = directories_for(name)?;
+    let metadata_path = directories.state.join(DEV_METADATA_FILE);
+    let text = std::fs::read_to_string(&metadata_path).map_err(|error| {
+        Error::failed(format!(
+            "dev instance {name:?} metadata missing at {}: {error} (create it with `tx dev create {name} --fake-engine`)",
+            metadata_path.display()
+        ))
+    })?;
+    let metadata: DevInstanceMetadata = serde_json::from_str(&text)
+        .map_err(|error| Error::failed(format!("parse {}: {error}", metadata_path.display())))?;
+    Ok((directories, metadata.tx_bin))
+}
+
+fn strip_tx_and_tmux(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let lossy = key.to_string_lossy();
+        if lossy == "TMUX" || lossy.starts_with("TMUX_") || lossy.starts_with("TX_") {
+            command.env_remove(&key);
+        }
+    }
+}
+
+fn verify_isolated_socket(
+    tx_bin: &Path,
+    instance: &str,
+    expected_socket: &Path,
+    view: &str,
+) -> Result<(), Error> {
+    let mut command = Command::new(tx_bin);
+    strip_tx_and_tmux(&mut command);
+    let output = command
+        .env(APPNAME_ENV, instance)
+        .args(["where", view])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            Error::failed(format!(
+                "cannot run {} where {view}: {error}",
+                tx_bin.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(Error::failed(format!(
+            "view {view:?} not found in dev instance {instance:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout);
+    let resolved_socket = resolved.split('\t').next().unwrap_or("").trim();
+    if resolved_socket != expected_socket.to_string_lossy() {
+        return Err(Error::failed(format!(
+            "refusing to attach: resolved socket {resolved_socket:?} does not match dev instance socket {}",
+            expected_socket.display()
+        )));
+    }
+    Ok(())
+}
+
+fn command_attach(arguments: &[String]) -> Result<u8, Error> {
+    let (instance, view) = match arguments {
+        [instance] => (instance.as_str(), "home"),
+        [instance, view] => (instance.as_str(), view.as_str()),
+        _ => return Err(Error::usage("attach takes <instance> [view]")),
+    };
+    let (directories, tx_bin) = load_dev_tx_bin(instance)?;
+    let expected_socket = directories.run.join(SOCKET_FILE);
+    verify_isolated_socket(&tx_bin, instance, &expected_socket, view)?;
+
+    let mut command = Command::new(&tx_bin);
+    strip_tx_and_tmux(&mut command);
+    command
+        .env(APPNAME_ENV, instance)
+        .args(["ui", "view", "attach", view]);
+    let error = command.exec();
+    Err(Error::failed(format!(
+        "cannot exec {} ui view attach {view}: {error}",
+        tx_bin.display()
+    )))
+}
+
+struct RunOptions {
+    instance: String,
+    tape: PathBuf,
+    output_mp4: PathBuf,
+    speed: f64,
+    gif: Option<PathBuf>,
+    no_keybar: bool,
+    html: Option<PathBuf>,
+    title: Option<String>,
+}
+
+fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Error> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut output_mp4: Option<PathBuf> = None;
+    let mut speed: f64 = 1.0;
+    let mut gif_requested = false;
+    let mut gif_path: Option<PathBuf> = None;
+    let mut no_keybar = false;
+    let mut html: Option<PathBuf> = None;
+    let mut title: Option<String> = None;
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "-o" | "--output" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("run: -o/--output needs a file path"))?;
+                output_mp4 = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--speed" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("run: --speed needs a positive number"))?;
+                let parsed: f64 = value
+                    .parse()
+                    .map_err(|_| Error::usage(format!("run: invalid --speed {value:?}")))?;
+                if !parsed.is_finite() || parsed <= 0.0 || parsed > 16.0 {
+                    return Err(Error::usage("run: --speed must be between 0 and 16"));
+                }
+                speed = parsed;
+                index += 2;
+            }
+            "--gif" => {
+                gif_requested = true;
+                if let Some(next) = arguments.get(index + 1)
+                    && !next.starts_with('-')
+                {
+                    gif_path = Some(PathBuf::from(next));
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            "--no-keybar" => {
+                no_keybar = true;
+                index += 1;
+            }
+            "--html" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("run: --html needs a file path"))?;
+                html = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--title" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("run: --title needs text"))?;
+                title = Some(value.clone());
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::usage(format!("run: unknown flag {flag:?}")));
+            }
+            positional => {
+                positionals.push(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    let [instance, tape] = positionals.as_slice() else {
+        return Err(Error::usage("run takes <instance> <tape> and -o <out.mp4>"));
+    };
+    let output_mp4 = output_mp4.ok_or_else(|| Error::usage("run requires -o <out.mp4>"))?;
+    let gif = if gif_requested {
+        Some(gif_path.unwrap_or_else(|| output_mp4.with_extension("gif")))
+    } else {
+        None
+    };
+
+    Ok(RunOptions {
+        instance: instance.clone(),
+        tape: PathBuf::from(tape),
+        output_mp4,
+        speed,
+        gif,
+        no_keybar,
+        html,
+        title,
+    })
+}
+
+fn bar_height_for(terminal_height: u32) -> u32 {
+    // Bold, high-legibility bottom bar (~10% of terminal height: 112px at 1080p, 144px at 1440p, 216px at 2160p).
+    let raw = ((terminal_height as f64) * 0.104).round() as u32;
+    let clamped = raw.max(64);
+    clamped + (clamped % 2)
+}
+
+fn command_run(arguments: &[String]) -> Result<u8, Error> {
+    let options = parse_run_options(arguments)?;
+    let (directories, _tx_bin) = load_dev_tx_bin(&options.instance)?;
+    let expected_socket = directories.run.join(SOCKET_FILE);
+    if !expected_socket.exists() {
+        return Err(Error::failed(format!(
+            "dev instance {:?} server is not running (missing {})",
+            options.instance,
+            expected_socket.display()
+        )));
+    }
+    if !options.tape.is_file() {
+        return Err(Error::failed(format!(
+            "tape file not found: {}",
+            options.tape.display()
+        )));
+    }
+
+    let temporary_dir =
+        tempfile::tempdir().map_err(|error| Error::failed(format!("create temp dir: {error}")))?;
+    let raw_mp4 = temporary_dir.path().join("raw.mp4");
+
+    // Prepend tx-record's own directory to PATH so `exec tx-record attach <instance> [view]`
+    // works reliably inside VHS regardless of the user's shell PATH.
+    let mut path_entries = Vec::new();
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(bin_dir) = current_exe.parent()
+    {
+        path_entries.push(bin_dir.to_path_buf());
+    }
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    let joined_path = std::env::join_paths(path_entries)
+        .map_err(|error| Error::failed(format!("join PATH: {error}")))?;
+
+    let mut command = Command::new("vhs");
+    strip_tx_and_tmux(&mut command);
+    command
+        .env("PATH", joined_path)
+        .arg(&options.tape)
+        .arg("-o")
+        .arg(&raw_mp4)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| Error::failed(format!("cannot start vhs: {error}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::failed("vhs stdout was not piped"))?;
+    let reader = BufReader::new(stdout);
+
+    let mut raw_logs: Vec<(f64, String)> = Vec::new();
+    let mut all_lines: Vec<String> = Vec::new();
+    let mut show_instant: Option<Instant> = None;
+    let mut hide_instant: Option<Instant> = None;
+
+    for line_result in reader.lines() {
+        let line =
+            line_result.map_err(|error| Error::failed(format!("read vhs stdout: {error}")))?;
+        let now = Instant::now();
+        let trimmed = line.trim().to_owned();
+        all_lines.push(trimmed.clone());
+        if trimmed == "Show" {
+            show_instant = Some(now);
+            continue;
+        }
+        if let Some(started) = show_instant
+            && hide_instant.is_none()
+        {
+            if trimmed == "Hide" {
+                hide_instant = Some(now);
+                continue;
+            }
+            raw_logs.push((now.duration_since(started).as_secs_f64(), trimmed));
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|error| Error::failed(format!("wait for vhs: {error}")))?;
+    if !output.status.success() {
+        let tail_start = all_lines.len().saturating_sub(25);
+        let stdout_tail = all_lines[tail_start..].join("\n");
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::failed(format!(
+            "vhs exited with {}:\n{stdout_tail}\n{stderr_text}",
+            output.status
+        )));
+    }
+
+    if let Some(parent) = options.output_mp4.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| Error::failed(format!("create {}: {error}", parent.display())))?;
+    }
+
+    let metadata = probe_video(&raw_mp4).map_err(Error::failed)?;
+    let wall_duration = match (show_instant, hide_instant) {
+        (Some(start), Some(end)) => end.duration_since(start).as_secs_f64(),
+        _ => metadata.duration_seconds,
+    };
+    let output_duration = metadata.duration_seconds / options.speed;
+
+    if options.no_keybar {
+        copy_or_retime_mp4(&raw_mp4, &options.output_mp4, options.speed).map_err(Error::failed)?;
+    } else {
+        let events = parse_vhs_log(&raw_logs, wall_duration, output_duration);
+        let bar_height = bar_height_for(metadata.height);
+        let mut renderer =
+            KeybarRenderer::new(events, metadata.width, bar_height).map_err(Error::failed)?;
+        burn_keybar_mp4(
+            &raw_mp4,
+            &options.output_mp4,
+            metadata,
+            bar_height,
+            options.speed,
+            |timestamp| renderer.render_frame(timestamp),
+        )
+        .map_err(Error::failed)?;
+    }
+
+    if let Some(gif_path) = &options.gif {
+        encode_gif(&options.output_mp4, gif_path, DEFAULT_GIF_WIDTH).map_err(Error::failed)?;
+    }
+
+    if let Some(html_path) = &options.html {
+        let report_title = options.title.clone().unwrap_or_else(|| {
+            options
+                .tape
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "VHS recording".to_owned())
+        });
+        let report_input = ReportInput {
+            title: report_title.clone(),
+            subtitle: format!(
+                "Isolated dev:{} recording ({:.1}s at {}x) with burned-in keystroke bar",
+                options.instance, output_duration, options.speed
+            ),
+            before: None,
+            after: None,
+            compare_tape: None,
+            clips: vec![ReportClip {
+                label: report_title,
+                mp4_path: options.output_mp4.clone(),
+                gif_path: options.gif.clone(),
+                tape_path: Some(options.tape.clone()),
+            }],
+        };
+        write_html_report(html_path, &report_input).map_err(Error::failed)?;
+    }
+
+    let mp4_kb = std::fs::metadata(&options.output_mp4)
+        .map(|meta| meta.len() / 1024)
+        .unwrap_or(0);
+    println!(
+        "recorded {} ({mp4_kb} KB, {:.1}s)",
+        options.output_mp4.display(),
+        output_duration
+    );
+    if let Some(gif_path) = &options.gif {
+        let gif_kb = std::fs::metadata(gif_path)
+            .map(|meta| meta.len() / 1024)
+            .unwrap_or(0);
+        println!("gif      {} ({gif_kb} KB)", gif_path.display());
+    }
+    if let Some(html_path) = &options.html {
+        let html_kb = std::fs::metadata(html_path)
+            .map(|meta| meta.len() / 1024)
+            .unwrap_or(0);
+        println!("html     {} ({html_kb} KB)", html_path.display());
+    }
+    Ok(0)
+}
+
+fn command_report(arguments: &[String]) -> Result<u8, Error> {
+    let mut output_html: Option<PathBuf> = None;
+    let mut title = "VHS Test Recording Report".to_owned();
+    let mut subtitle =
+        "Self-contained full-width review report with 0.5x/1x/1.5x/2x/4x speed controls".to_owned();
+    let mut before: Option<PathBuf> = None;
+    let mut after: Option<PathBuf> = None;
+    let mut compare_tape: Option<PathBuf> = None;
+    let mut clips: Vec<ReportClip> = Vec::new();
+    let mut tapes: Vec<PathBuf> = Vec::new();
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "-o" | "--output" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: -o/--output needs a file path"))?;
+                output_html = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--title" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --title needs text"))?;
+                title = value.clone();
+                index += 2;
+            }
+            "--subtitle" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --subtitle needs text"))?;
+                subtitle = value.clone();
+                index += 2;
+            }
+            "--before" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --before needs an MP4 path"))?;
+                before = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--after" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --after needs an MP4 path"))?;
+                after = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--compare-tape" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --compare-tape needs a tape path"))?;
+                compare_tape = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--clip" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --clip needs <label>=<mp4>"))?;
+                let (label, path) = value
+                    .split_once('=')
+                    .ok_or_else(|| Error::usage("report: --clip expects <label>=<path.mp4>"))?;
+                clips.push(ReportClip {
+                    label: label.to_owned(),
+                    mp4_path: PathBuf::from(path),
+                    gif_path: None,
+                    tape_path: None,
+                });
+                index += 2;
+            }
+            "--tape" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("report: --tape needs a tape path"))?;
+                tapes.push(PathBuf::from(value));
+                index += 2;
+            }
+            other => {
+                return Err(Error::usage(format!("report: unknown argument {other:?}")));
+            }
+        }
+    }
+
+    for (clip, tape) in clips.iter_mut().zip(tapes) {
+        clip.tape_path = Some(tape);
+    }
+
+    let output_html = output_html.ok_or_else(|| Error::usage("report requires -o <out.html>"))?;
+    if before.is_none() && after.is_none() && clips.is_empty() {
+        return Err(Error::usage(
+            "report needs --before/--after and/or at least one --clip <label>=<mp4>",
+        ));
+    }
+    if before.is_some() != after.is_some() {
+        return Err(Error::usage(
+            "report requires both --before and --after together",
+        ));
+    }
+
+    let bytes = write_html_report(
+        &output_html,
+        &ReportInput {
+            title,
+            subtitle,
+            before,
+            after,
+            compare_tape,
+            clips,
+        },
+    )
+    .map_err(Error::failed)?;
+    println!("wrote {} ({} KB)", output_html.display(), bytes / 1024);
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_live_tx_ide_instance() {
+        assert!(validate_instance_name("tx-ide").is_err());
+        assert!(validate_instance_name("").is_err());
+        assert!(validate_instance_name("../oops").is_err());
+        assert!(validate_instance_name("vhs-demo").is_ok());
+    }
+
+    #[test]
+    fn bar_height_scales_cleanly_with_even_pixels() {
+        assert_eq!(bar_height_for(720), 76);
+        assert_eq!(bar_height_for(1080), 112);
+        assert_eq!(bar_height_for(1440), 150);
+        assert_eq!(bar_height_for(2160), 226);
+        assert_eq!(bar_height_for(1080) % 2, 0);
+    }
+}

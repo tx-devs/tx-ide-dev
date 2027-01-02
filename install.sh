@@ -3,7 +3,7 @@
 # <config>/plugins/<id>/{plugin.yaml, bin/, harness/}. `tx update` then publishes their agents
 # and skills; this script does not run it.
 #
-#   ./install.sh [bench] [dev]
+#   ./install.sh [bench] [dev] [record]
 #
 # TX_APPNAME=<name> ./install.sh installs into the tx instance <name>.
 set -euo pipefail
@@ -18,7 +18,7 @@ fi
 PLUGINS="${TX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/${TX_APPNAME:-tx-ide}}/plugins"
 TARGET="${CARGO_TARGET_DIR:-$REPOSITORY/target}"
 
-[ $# -gt 0 ] || set -- bench dev
+[ $# -gt 0 ] || set -- bench dev record
 packages=()
 for id in "$@"; do
   if [ ! -f "$id/plugin.yaml" ]; then
