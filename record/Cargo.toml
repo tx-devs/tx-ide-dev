@@ -1,0 +1,22 @@
+[package]
+name = "tx-record"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "User plugin: `tx record`, isolated VHS terminal recordings with a burned-in keystroke bar and speed-controlled HTML review reports."
+
+[[bin]]
+name = "tx-record"
+path = "src/main.rs"
+
+[dependencies]
+tx-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+ab_glyph = "0.2"
+base64 = "0.22"
+
+[lints]
+workspace = true

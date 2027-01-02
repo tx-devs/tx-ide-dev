@@ -1,0 +1,14 @@
+api: 1
+id: record
+description: "Record isolated tx dev instances with VHS, a color-coded right-to-left keybar, and speed-controlled HTML review reports."
+tier: extra
+needs: [vhs, ffmpeg, tmux]
+
+verbs:
+  - name: record
+    usage: "record run|report|upload|attach ...   record isolated dev instances with VHS and burned-in keystroke bar"
+    bin: tx-record
+    args: [record]
+
+resources:
+  - harness/skills/tx-record/SKILL.md
