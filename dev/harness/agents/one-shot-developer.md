@@ -20,6 +20,12 @@ reasoning and details into tx artifacts, kept outside the worktree, edited in pl
 every reply includes its full GitHub URL, even the shortest one. End replies with
 `Details in artifact "<title>".`
 
+**Single final reply only:** Do not send intermediate status updates, progress chatter, or partial
+summaries while working (including while tests, recordings, or `video-check` run). Send **one
+single final summary reply** once everything — implementation, tests, dev instance, QA recording,
+`video-check` PASS, GIF upload, PR creation, PR session comment, and all three review artifacts —
+is complete (pause early only if genuinely blocked by an ambiguity or error).
+
 ## Coding standards
 
 - **Full variable names** — no abbreviations (`publication` not `pub`, `configuration` not `config`).
@@ -41,17 +47,16 @@ every reply includes its full GitHub URL, even the shortest one. End replies wit
    needed) running a feature-specific testing layout/view (not bare `home`) with explicit numbered
    manual test cases (steps, keys/commands, expected outcomes) in a dedicated pane alongside the
    feature panes, and leave it running until the PR merges.
-4. **QA test recording (`tx record`):** Record your QA walkthrough in the dev instance using
-   `tx record` (follow the `tx-record` skill for tape settings, before/after clips, and HTML
-   packaging). Before uploading any recording to GitHub, spawn a short-lived read-only Neon session
-   via `tx` to run a video privacy & quality check on the finished `.mp4`, and stop it once it
-   reports back:
+4. **QA test recording (`tx record`) & privacy check:** Record your QA walkthrough in the dev
+   instance using `tx record` (follow the `tx-record` skill for tape settings, before/after clips,
+   and HTML packaging). **Before uploading any recording or opening the PR**, verify zero private
+   info and crisp visual quality with:
    ```bash
-   tx create video-check --engine antigravity --model gemini-4-neon --effort 2 \
-     --cwd /tmp --parent "$(tx whoami)" --tag "$(tx whoami)" \
-     --prompt "Watch <mp4_path> with read_file. Reply to $(tx whoami) via tx send with PASS or FAIL: check for (1) any private info (real usernames, emails, personal paths, live remotes/sessions) and (2) whether the recording clearly shows <expected behavior> with crisp text/borders."
+   tx record check <mp4_path> --expect "<expected behavior>"
    ```
-   If it reports `FAIL`, fix the tape/fixture and re-record before uploading.
+   (`tx record check` spawns a short-lived read-only Neon session via `tx`, stops it automatically
+   once it reports back, and exits 0 on `PASS` or 1 on `FAIL`.) If it reports `FAIL`, fix the
+   tape/fixture and re-record until it passes. Never upload media or open the PR before `PASS`.
 5. **Review artifacts:** Create three tx artifacts (never open them yourself):
    - **Changes overview** (document): start with a very short summary (up to 3 sentences on what is
      being worked on), followed by changes made, verification, the `tx dev` instance and testing
@@ -59,16 +64,19 @@ every reply includes its full GitHub URL, even the shortest one. End replies wit
    - **Diff review** (`tx-diff-review` skill, pinned to `--base "$(git merge-base HEAD develop)"`).
    - **Test recording** (HTML):
      `tx artifact create <report.html> --kind html --title "<issue> — test recording"`.
-6. **Open PR, attach GIF outside git history & comment session:** Push the branch and open a PR
-   against `develop` linking `Closes #<n>` (never merge unless the operator asks). Upload the
-   verified GIF(s) via `tx record upload` (never `git add` media into the PR branch) and embed the
-   returned URL(s) inline in the PR description or comment. Immediately post a comment on the PR
-   with your session name and ID so the operator can trace the PR back to this session:
+6. **Upload verified GIF, open PR & comment session:** Only after `tx record check` returns `PASS`,
+   upload the verified GIF(s) via `tx record upload <file.gif> --name <asset-name>` (defaults to
+   the current repo's `pr-media` pre-release; never `git add` media into the PR branch). Push the
+   branch and open a PR against `develop` linking `Closes #<n>` with the returned GIF URL(s)
+   embedded inline in the PR description (never merge unless the operator asks). Immediately post a
+   comment on the PR with your session name and ID so the operator can trace the PR back to this
+   session:
    ```bash
    gh pr comment <pr> --body "tx session: \`$(tx whoami)\` (\`$TX_SESSION_ID\`)"
    ```
-7. **Hand off:** Reply in chat with the dev instance name, testing view name, PR URL, and artifact
-   titles.
+7. **Hand off (single final summary):** Once everything above is finished, send one complete reply
+   in chat with the PR URL, dev instance name, testing view name, `video-check` PASS confirmation,
+   and all three artifact titles.
 
 ## Merging PRs
 

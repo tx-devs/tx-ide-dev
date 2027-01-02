@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use tx_core::config::{Directories, SOCKET_FILE};
@@ -26,8 +26,8 @@ use crate::keybar::KeybarRenderer;
 
 const DEV_METADATA_FILE: &str = "dev-instance.json";
 const DEFAULT_GIF_WIDTH: u32 = 1280;
-const DEFAULT_UPLOAD_REPO: &str = "tx-devs/tx-ide-dev";
 const DEFAULT_UPLOAD_TAG: &str = "pr-media";
+const DEFAULT_CHECK_TIMEOUT_SECONDS: u64 = 180;
 const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024; // 10 MB GitHub inline media limit
 
 pub const USAGE: &str = "\
@@ -49,9 +49,14 @@ subcommands:
       Assemble recorded MP4 clips (and/or a synchronized Before/After pair) into a
       self-contained full-width HTML review page with 0.5x/1x/1.5x/2x/4x speed controls.
 
+  check <file.mp4> [--expect <description>] [--timeout <seconds>]
+      Spawn a short-lived read-only Neon session via `tx create` to watch <file.mp4>
+      for private info and visual quality, stop it once it writes PASS/FAIL, print the
+      verdict, and exit 0 on PASS or 1 on FAIL.
+
   upload <file.gif> --name <asset-name> [--repo <owner/repo>] [--tag <tag>]
-      Upload a verified GIF/WebP/PNG to GitHub Release asset storage (default:
-      tx-devs/tx-ide-dev tag `pr-media`, zero git-history bloat) and print its inline URL.
+      Upload a verified GIF/WebP/PNG to GitHub Release asset storage (defaults to the
+      current repo's `pr-media` pre-release, zero git-history bloat) and print its URL.
 
   attach <instance> [view]
       Tape helper: strip all TMUX*/TX_* variables, verify the socket belongs to
@@ -107,6 +112,7 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
         }
         "run" => command_run(rest),
         "report" => command_report(rest),
+        "check" => command_check(rest),
         "upload" => command_upload(rest),
         "attach" => command_attach(rest),
         other => Err(Error::usage(format!("unknown subcommand {other:?}"))),
@@ -231,7 +237,17 @@ fn verify_isolated_socket(
     Ok(())
 }
 
+fn is_help_request(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|argument| argument == "-h" || argument == "--help")
+}
+
 fn command_attach(arguments: &[String]) -> Result<u8, Error> {
+    if is_help_request(arguments) {
+        print!("{USAGE}");
+        return Ok(0);
+    }
     let (instance, view) = match arguments {
         [instance] => (instance.as_str(), "home"),
         [instance, view] => (instance.as_str(), view.as_str()),
@@ -374,6 +390,10 @@ fn bar_height_for(terminal_height: u32) -> u32 {
 }
 
 fn command_run(arguments: &[String]) -> Result<u8, Error> {
+    if is_help_request(arguments) {
+        print!("{USAGE}");
+        return Ok(0);
+    }
     let options = parse_run_options(arguments)?;
     let (directories, metadata) = load_dev_metadata(&options.instance)?;
     verify_safe_recording_instance(
@@ -562,6 +582,10 @@ fn command_run(arguments: &[String]) -> Result<u8, Error> {
 }
 
 fn command_report(arguments: &[String]) -> Result<u8, Error> {
+    if is_help_request(arguments) {
+        print!("{USAGE}");
+        return Ok(0);
+    }
     let mut output_html: Option<PathBuf> = None;
     let mut title = "VHS Test Recording Report".to_owned();
     let mut subtitle =
@@ -751,10 +775,301 @@ fn ensure_release_exists(repo: &str, tag: &str) -> Result<(), Error> {
     Ok(())
 }
 
+struct SessionStopGuard {
+    session_id: String,
+}
+
+impl Drop for SessionStopGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("tx")
+            .args(["stop", &self.session_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn parse_verdict(content: &str) -> Option<(bool, String)> {
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let upper = first_line.to_ascii_uppercase();
+    if upper == "PASS" || upper.starts_with("PASS:") || upper.starts_with("PASS ") {
+        Some((true, first_line.to_owned()))
+    } else if upper == "FAIL" || upper.starts_with("FAIL:") || upper.starts_with("FAIL ") {
+        Some((false, first_line.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn ensure_empty_check_repo() -> Result<PathBuf, Error> {
+    let repo_dir = std::env::temp_dir().join("tx-record-check-repo");
+    if repo_dir.join(".git").exists() {
+        return Ok(repo_dir);
+    }
+    std::fs::create_dir_all(&repo_dir)
+        .map_err(|error| Error::failed(format!("create {}: {error}", repo_dir.display())))?;
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::failed(format!("git init check repo: {error}")))?;
+    if !init.status.success() {
+        return Err(Error::failed(format!(
+            "git init check repo failed: {}",
+            String::from_utf8_lossy(&init.stderr).trim()
+        )));
+    }
+    let commit = Command::new("git")
+        .args([
+            "-c",
+            "user.name=tx-record",
+            "-c",
+            "user.email=tx-record@local",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .current_dir(&repo_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::failed(format!("git commit check repo: {error}")))?;
+    if !commit.status.success() {
+        return Err(Error::failed(format!(
+            "git commit check repo failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        )));
+    }
+    Ok(repo_dir)
+}
+
+fn current_tx_session_name() -> Option<String> {
+    let output = Command::new("tx")
+        .arg("whoami")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn session_has_ended(session_id: &str) -> bool {
+    let Ok(output) = Command::new("tx")
+        .args(["show", session_id])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.contains("\"state\": \"ended\"") || text.contains("\"state\":\"ended\"")
+}
+
+fn command_check(arguments: &[String]) -> Result<u8, Error> {
+    if is_help_request(arguments) {
+        print!("{USAGE}");
+        return Ok(0);
+    }
+
+    let mut video_file: Option<PathBuf> = None;
+    let mut expected_behavior = "the intended UI behavior".to_owned();
+    let mut timeout_seconds = DEFAULT_CHECK_TIMEOUT_SECONDS;
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--expect" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("check: --expect needs a description"))?;
+                expected_behavior = value.clone();
+                index += 2;
+            }
+            "--timeout" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| Error::usage("check: --timeout needs seconds"))?;
+                timeout_seconds = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or_else(|| Error::usage(format!("check: invalid --timeout {value:?}")))?;
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::usage(format!("check: unknown flag {flag:?}")));
+            }
+            positional => {
+                if video_file.is_some() {
+                    return Err(Error::usage(format!(
+                        "check: unexpected extra argument {positional:?}"
+                    )));
+                }
+                video_file = Some(PathBuf::from(positional));
+                index += 1;
+            }
+        }
+    }
+
+    let video_file = video_file
+        .ok_or_else(|| Error::usage("check takes <file.mp4> [--expect <description>]"))?;
+    let canonical_video = std::fs::canonicalize(&video_file).map_err(|error| {
+        Error::failed(format!("cannot access {}: {error}", video_file.display()))
+    })?;
+    if !canonical_video.is_file() {
+        return Err(Error::failed(format!(
+            "not a file: {}",
+            canonical_video.display()
+        )));
+    }
+
+    let check_repo = ensure_empty_check_repo()?;
+    let verdict_dir =
+        tempfile::tempdir().map_err(|error| Error::failed(format!("create temp dir: {error}")))?;
+    let verdict_path = verdict_dir.path().join("verdict.txt");
+
+    let unique_suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() ^ std::process::id())
+        .unwrap_or_else(|_| std::process::id())
+        & 0x00ff_ffff;
+    let session_name = format!("video-check-{unique_suffix:06x}");
+
+    let prompt = format!(
+        "Watch {} with read_file. Then write a single line to {} (using write_file or shell) starting with either PASS: or FAIL: followed by a brief reason. Check two things: (1) zero private info anywhere in the video (no real usernames, emails, personal file paths, live remotes, or real sessions) and (2) the recording clearly shows {} with crisp, readable text and borders. Do not use tx send.",
+        canonical_video.display(),
+        verdict_path.display(),
+        expected_behavior,
+    );
+
+    let mut create = Command::new("tx");
+    create.args([
+        "create",
+        &session_name,
+        "--engine",
+        "antigravity",
+        "--model",
+        "gemini-4-neon",
+        "--effort",
+        "2",
+        "--cwd",
+    ]);
+    create.arg(&check_repo);
+    if let Some(parent_session) = current_tx_session_name() {
+        create.args(["--parent", &parent_session, "--tag", &parent_session]);
+    }
+    create.args(["--prompt", &prompt]);
+    create.stdin(Stdio::null());
+
+    let create_output = create
+        .output()
+        .map_err(|error| Error::failed(format!("cannot run tx create for video-check: {error}")))?;
+    if !create_output.status.success() {
+        return Err(Error::failed(format!(
+            "tx create {session_name} failed: {}",
+            String::from_utf8_lossy(&create_output.stderr).trim()
+        )));
+    }
+    let session_id = String::from_utf8_lossy(&create_output.stdout)
+        .trim()
+        .to_owned();
+    if session_id.is_empty() {
+        return Err(Error::failed(format!(
+            "tx create {session_name} returned an empty session id"
+        )));
+    }
+    let _stop_guard = SessionStopGuard {
+        session_id: session_id.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut last_state_check = Instant::now();
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&verdict_path)
+            && let Some((passed, line)) = parse_verdict(&content)
+        {
+            println!("{line}");
+            return if passed {
+                Ok(0)
+            } else {
+                Err(Error::failed("video-check reported FAIL"))
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::failed(format!(
+                "video-check ({session_name}) timed out after {timeout_seconds}s without writing PASS/FAIL"
+            )));
+        }
+        if last_state_check.elapsed() >= Duration::from_secs(5) {
+            last_state_check = Instant::now();
+            if session_has_ended(&session_id) {
+                if let Ok(content) = std::fs::read_to_string(&verdict_path)
+                    && let Some((passed, line)) = parse_verdict(&content)
+                {
+                    println!("{line}");
+                    return if passed {
+                        Ok(0)
+                    } else {
+                        Err(Error::failed("video-check reported FAIL"))
+                    };
+                }
+                return Err(Error::failed(format!(
+                    "video-check ({session_name}) ended before writing PASS/FAIL"
+                )));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn resolve_current_github_repo() -> Result<String, Error> {
+    let output = Command::new("gh")
+        .args([
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::failed(format!("cannot run gh repo view: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::usage(
+            "upload: could not infer GitHub repo from current directory; pass --repo <owner/repo>",
+        ));
+    }
+    let repo = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if repo.is_empty() || !repo.contains('/') {
+        return Err(Error::usage(
+            "upload: could not infer GitHub repo from current directory; pass --repo <owner/repo>",
+        ));
+    }
+    Ok(repo)
+}
+
 fn command_upload(arguments: &[String]) -> Result<u8, Error> {
+    if is_help_request(arguments) {
+        print!("{USAGE}");
+        return Ok(0);
+    }
+
     let mut file: Option<PathBuf> = None;
     let mut asset_name: Option<String> = None;
-    let mut repo = DEFAULT_UPLOAD_REPO.to_owned();
+    let mut repo: Option<String> = None;
     let mut tag = DEFAULT_UPLOAD_TAG.to_owned();
 
     let mut index = 0;
@@ -771,7 +1086,7 @@ fn command_upload(arguments: &[String]) -> Result<u8, Error> {
                 let value = arguments
                     .get(index + 1)
                     .ok_or_else(|| Error::usage("upload: --repo needs <owner/repo>"))?;
-                repo = value.clone();
+                repo = Some(value.clone());
                 index += 2;
             }
             "--tag" => {
@@ -801,6 +1116,10 @@ fn command_upload(arguments: &[String]) -> Result<u8, Error> {
         Error::usage("upload requires --name <asset-name> (e.g. pr-495-after.gif)")
     })?;
     validate_upload_asset(&file, &asset_name).map_err(Error::usage)?;
+    let repo = match repo {
+        Some(explicit) => explicit,
+        None => resolve_current_github_repo()?,
+    };
 
     ensure_release_exists(&repo, &tag)?;
 
@@ -857,5 +1176,19 @@ mod tests {
         assert!(validate_upload_asset(temp.path(), "pr-123-after.mp4").is_err());
         assert!(validate_upload_asset(temp.path(), "../evil.gif").is_err());
         assert!(validate_upload_asset(temp.path(), "").is_err());
+    }
+
+    #[test]
+    fn parses_pass_and_fail_verdicts() {
+        assert_eq!(
+            parse_verdict("\nPASS: clean video\n"),
+            Some((true, "PASS: clean video".to_owned()))
+        );
+        assert_eq!(
+            parse_verdict("fail: username visible"),
+            Some((false, "fail: username visible".to_owned()))
+        );
+        assert_eq!(parse_verdict("still checking..."), None);
+        assert_eq!(parse_verdict("   \n  "), None);
     }
 }

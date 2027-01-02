@@ -18,7 +18,8 @@ It refuses `tx-ide` and dynamically strips all inherited `TMUX*` and `TX_*` vari
 ```bash
 tx record run <instance> <tape> -o <out.mp4> [--speed <N>] [--gif [<out.gif>]] [--no-keybar] [--html <out.html>] [--title <title>] [--allow-real-engine]
 tx record report -o <out.html> [--title <title>] [--before <mp4>] [--after <mp4>] [--compare-tape <tape>] [--clip <label>=<mp4>]... [--tape <file.tape>]...
-tx record upload <file.gif> --name <asset-name> [--repo tx-devs/tx-ide-dev] [--tag pr-media]
+tx record check <file.mp4> [--expect <description>] [--timeout <seconds>]
+tx record upload <file.gif> --name <asset-name> [--repo <owner/repo>] [--tag pr-media]
 tx record attach <instance> [view]
 ```
 
@@ -73,4 +74,6 @@ Sleep 400ms
    `tx artifact create review.html --kind html --title "<topic> — test recording"` and tell the
    operator the title (never open it yourself).
 6. **Zero private content:** Always record `--fake-engine` dev instances with made-up session names
-   and a clean demo directory (e.g. `/tmp/demo-repo`).
+   and a clean demo directory (e.g. `/tmp/demo-repo`). Run `tx record check <out.mp4> --expect "..."`
+   before uploading with `tx record upload` (which defaults to the current repo's `pr-media`
+   pre-release).
