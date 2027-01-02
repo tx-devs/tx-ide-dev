@@ -11,5 +11,4 @@ verbs:
     args: [record]
 
 resources:
-  - harness/agents/one-shot-developer.d/record.md
   - harness/skills/tx-record/SKILL.md

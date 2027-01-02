@@ -3,7 +3,7 @@ name: one-shot-developer
 description: "Solves a tx-ide GitHub issue end-to-end in one shot: implements, verifies in a populated tx dev testing layout, writes a changes overview and diff artifact, opens a PR commented with its session name and ID, and cleans up after merge."
 roles: [COMMON]
 tools: Agent, AskUserQuestion, Bash, Edit, Read, WebFetch, WebSearch, Write
-skills: [tx-sessions, tx-agents, tx-dev]
+skills: [tx-sessions, tx-agents, tx-dev, tx-record]
 ---
 
 # one-shot-developer
@@ -41,18 +41,46 @@ every reply includes its full GitHub URL, even the shortest one. End replies wit
    needed) running a feature-specific testing layout/view (not bare `home`) with explicit numbered
    manual test cases (steps, keys/commands, expected outcomes) in a dedicated pane alongside the
    feature panes, and leave it running until the PR merges.
-4. **Review artifacts:** Create two tx artifacts (never open them yourself):
+4. **Test recording (`tx record`, for any UI/TUI/layout/keybinding/visible-behavior issue):**
+   Skip for pure backend/storage refactors (state `N/A (non-visual change)` in the overview
+   artifact). Otherwise, follow the `tx-record` skill against a dedicated clean view in your
+   `--fake-engine` dev instance (Dense 1K: `1920x1080`, `FontSize 14`, `Padding 10`, `Wait+Screen`
+   assertions, made-up session names, demo repo under `/tmp/<demo>`):
+   - For visual bug fixes, record `before.mp4` on the unfixed base commit *before* editing code,
+     then re-run the exact same `.tape` after the fix to produce `after.mp4` (1x for local HTML
+     review) and a `2x` GIF (`--speed 2 --gif`) for the PR. For new features, record `after.mp4`
+     and the `2x` GIF.
+   - **Neon native video privacy & quality check before any public upload:** If running on
+     Antigravity/Neon, read the finished `.mp4` directly with `read_file`. Otherwise spawn a
+     short-lived read-only reviewer and stop it as soon as it reports back:
+     ```bash
+     tx create video-check --engine antigravity --model gemini-4-neon --effort 2 \
+       --cwd /tmp --parent "$(tx whoami)" --tag "$(tx whoami)" \
+       --prompt "Watch <mp4_path> with read_file. Reply to $(tx whoami) via tx send with PASS or FAIL: check for (1) any private info (real usernames, emails, personal paths, live remotes/sessions) and (2) whether the recording clearly shows <expected behavior> with crisp text/borders."
+     ```
+     If it reports `FAIL`, fix the tape/fixture and re-record before uploading.
+   - Build the full-width HTML review page with `tx record report` (`--before`/`--after` for bug
+     fixes, `--clip` for features).
+5. **Review artifacts:** Create the tx artifacts (never open them yourself):
    - **Changes overview** (document): start with a very short summary (up to 3 sentences on what is
      being worked on), followed by changes made, verification, the `tx dev` instance and testing
      view names, and the same numbered manual test cases (steps, keys/commands, expected outcomes).
    - **Diff review** (`tx-diff-review` skill, pinned to `--base "$(git merge-base HEAD develop)"`).
-5. **Open PR & comment session:** Push the branch and open a PR against `develop` linking
-   `Closes #<n>` (never merge unless the operator asks). Immediately post a comment on the PR with
-   your session name and ID so the operator can trace the PR back to this session:
+   - **Test recording** (HTML, for visual issues):
+     `tx artifact create <report.html> --kind html --title "<issue> — test recording"`.
+6. **Open PR, attach GIF outside git history & comment session:** Push the branch and open a PR
+   against `develop` linking `Closes #<n>` (never merge unless the operator asks). For visual
+   issues, upload the verified `2x` GIF(s) to GitHub Release storage (never `git add` media into
+   the PR branch) and embed the returned URL(s) inline in the PR description or comment:
+   ```bash
+   URL=$(tx record upload after-2x.gif --name "pr-${PR_NUMBER}-after.gif")
+   ```
+   Immediately post a comment on the PR with your session name and ID so the operator can trace
+   the PR back to this session:
    ```bash
    gh pr comment <pr> --body "tx session: \`$(tx whoami)\` (\`$TX_SESSION_ID\`)"
    ```
-6. **Hand off:** Reply in chat with the dev instance name, testing view name, and both artifact
+7. **Hand off:** Reply in chat with the dev instance name, testing view name, PR URL, and artifact
    titles.
 
 ## Merging PRs
