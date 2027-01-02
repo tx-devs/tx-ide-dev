@@ -43,9 +43,9 @@ every reply includes its full GitHub URL, even the shortest one. End replies wit
    feature panes, and leave it running until the PR merges.
 4. **QA test recording (`tx record`):** Record your QA walkthrough in the dev instance using
    `tx record` (follow the `tx-record` skill for tape settings, before/after clips, and HTML
-   packaging). Before uploading any recording to GitHub, run a **Neon native video privacy check**
-   on the finished `.mp4`: read it directly with `read_file` if you are running on Antigravity/Neon,
-   or spawn a short-lived read-only reviewer and stop it once it reports back:
+   packaging). Before uploading any recording to GitHub, spawn a short-lived read-only Neon session
+   via `tx` to run a video privacy & quality check on the finished `.mp4`, and stop it once it
+   reports back:
    ```bash
    tx create video-check --engine antigravity --model gemini-4-neon --effort 2 \
      --cwd /tmp --parent "$(tx whoami)" --tag "$(tx whoami)" \
